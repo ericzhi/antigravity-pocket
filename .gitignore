@@ -1,0 +1,17 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+*.keystore
+*.jks
+.DS_Store
+captures/
+.cxx/
+
+.kotlin/
+/handoff/
+*.apk
+.env*
+/app/src/main/assets/local-python/*.zip
