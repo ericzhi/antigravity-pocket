@@ -109,6 +109,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.agypocket.app.MainUiState
+import android.net.Uri
+import dev.agypocket.app.ui.changes.ProjectChangesDialog
+import dev.agypocket.app.ui.preview.ProjectPreviewDialog
+import dev.agypocket.app.ui.workspace.VisibleWorkspaceActions
 import dev.agypocket.app.acp.AcpModeInfo
 import dev.agypocket.app.acp.AcpModelInfo
 import dev.agypocket.app.acp.ChatMessage
@@ -130,6 +134,10 @@ import kotlinx.coroutines.launch
 @Composable
 fun DesktopWorkspaceScreen(
     state: MainUiState,
+    taskLabel: String? = null,
+    incomingShares: List<Uri> = emptyList(),
+    onSharedHandled: () -> Unit = {},
+    onNewPreviewChat: () -> Unit = {},
     onSendMessage: (String) -> Unit,
     onStopStreaming: () -> Unit,
     onNewChat: () -> Unit,
@@ -173,6 +181,51 @@ fun DesktopWorkspaceScreen(
         var inputText by remember { mutableStateOf("") }
         var showNewWorkspaceDialog by remember { mutableStateOf(false) }
         var newWorkspaceName by remember { mutableStateOf("") }
+        var showFileChanges by remember { mutableStateOf(false) }
+        var choosePreview by remember { mutableStateOf(false) }
+        var previewFile by remember(state.activeWorkspacePath) { mutableStateOf<String?>(null) }
+        val hasChanges = state.projectChanges?.takeIf { state.changesWorkspacePath == state.activeWorkspacePath }
+        if (showFileChanges && hasChanges != null) {
+            ProjectChangesDialog(hasChanges, onDismiss = { showFileChanges = false })
+        }
+        previewFile?.let { relativePath ->
+            ProjectPreviewDialog(
+                workspacePath = state.activeWorkspacePath,
+                htmlRelativePath = relativePath,
+                mcpRegistration = state.previewRegistration,
+                onAskPreview = if (!state.isStreaming && state.previewRegistration != null) ({
+                    onSendMessage("请用本次明确授权的网页预览工具 inspect_preview 和 preview_console 检查当前页面，只汇报实际看到的结果。不要访问外部网站或执行命令。")
+                }) else null,
+                onDismiss = { previewFile = null },
+            )
+        }
+        if (choosePreview) {
+            val pages = state.workspaceFiles.filter {
+                !it.isDirectory && (it.name.endsWith(".html", true) || it.name.endsWith(".htm", true))
+            }
+            AlertDialog(
+                onDismissRequest = { choosePreview = false },
+                title = { Text("预览项目网页") },
+                text = {
+                    Column(Modifier.heightIn(max = 330.dp).verticalScroll(rememberScrollState())) {
+                        if (pages.isEmpty()) Text("当前项目还没有 HTML 文件。让助手生成页面后，就可以在这里打开。")
+                        state.previewNotice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        if (state.previewRegistration == null) {
+                            TextButton(
+                                enabled = !state.isStreaming && state.connectionState is ConnectionState.Ready,
+                                onClick = onNewPreviewChat,
+                            ) { Text("新建网页检查会话") }
+                        }
+                        pages.take(80).forEach { page ->
+                            TextButton(onClick = { choosePreview = false; previewFile = page.relativePath }) {
+                                Text(page.relativePath)
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { choosePreview = false }) { Text("关闭") } },
+            )
+        }
 
         val drawerState = rememberDrawerState(DrawerValue.Closed)
         val scope = rememberCoroutineScope()
@@ -211,6 +264,26 @@ fun DesktopWorkspaceScreen(
         val centerContent: @Composable (Modifier) -> Unit = { mod ->
             CenterAgentCanvas(
                 state = state,
+                projectToolbar = {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        VisibleWorkspaceActions(
+                            workspacePath = state.activeWorkspacePath,
+                            sharedUris = incomingShares,
+                            onImported = onSelectWorkspace,
+                            onSharedHandled = onSharedHandled,
+                            busy = state.isStreaming || state.isRunningTerminal,
+                        )
+                        TextButton(onClick = { showFileChanges = true }, enabled = hasChanges != null) { Text("文件差异") }
+                        TextButton(onClick = { choosePreview = true }) { Text("网页预览") }
+                    }
+                    taskLabel?.let { status ->
+                        Text(status, modifier = Modifier.padding(start = 18.dp, bottom = 6.dp),
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
                 inputText = inputText,
                 onInputChange = { inputText = it },
                 isLeftSidebarOpen = if (isTabletWide) showLeftSidebar else drawerState.isOpen,
@@ -703,6 +776,7 @@ private fun SidebarShortcutRow(
 @Composable
 private fun CenterAgentCanvas(
     state: MainUiState,
+    projectToolbar: @Composable () -> Unit,
     inputText: String,
     onInputChange: (String) -> Unit,
     isLeftSidebarOpen: Boolean,
@@ -772,6 +846,7 @@ private fun CenterAgentCanvas(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            ModelQuotaBadge(state.models.firstOrNull { it.id == state.currentModelId }?.name ?: state.currentModelId)
             IconButton(onClick = onNewChat, enabled = !state.isStreaming, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Rounded.Add, contentDescription = "新建对话", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
             }
@@ -786,6 +861,7 @@ private fun CenterAgentCanvas(
         }
         HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
+        projectToolbar()
         if (state.planSteps.isNotEmpty()) {
             LivePlanBanner(steps = state.planSteps)
         }
@@ -1225,8 +1301,6 @@ private fun DesktopComposerWithPopups(
     modifier: Modifier = Modifier,
 ) {
     var showModelMenu by remember { mutableStateOf(false) }
-    var showQuota by remember { mutableStateOf(false) }
-    if (showQuota) ModelQuotaDialog(onDismiss = { showQuota = false })
     var showModeMenu by remember { mutableStateOf(false) }
     val isCurrentlyDark = when (state.themeMode) {
         ThemeMode.DARK -> true
@@ -1443,7 +1517,6 @@ private fun DesktopComposerWithPopups(
                                 modifier = Modifier.widthIn(max = 210.dp),
                             ) { showModelMenu = true }
                             DropdownMenu(expanded = showModelMenu, onDismissRequest = { showModelMenu = false }) {
-                                DropdownMenuItem(text = { Text("查看模型额度") }, onClick = { showModelMenu = false; showQuota = true })
                                 if (state.models.isEmpty()) DropdownMenuItem(text = { Text("模型列表暂不可用") }, enabled = false, onClick = {})
                                 state.models.forEach { m: AcpModelInfo ->
                                     DropdownMenuItem(

@@ -25,7 +25,12 @@ import dev.agypocket.app.binary.AgyBinaryManager
 import dev.agypocket.app.binary.InstallProgress
 import dev.agypocket.app.service.AgyEngineService
 import dev.agypocket.app.terminal.LocalShellRunner
+import dev.agypocket.app.taskstatus.TaskStatusStore
+import dev.agypocket.app.workspace.ProjectChanges
+import dev.agypocket.app.workspace.ProjectChangeSet
+import dev.agypocket.app.workspace.ProjectSnapshot
 import dev.agypocket.app.ui.theme.ThemeMode
+import dev.agypocket.app.ui.preview.PreviewMcpBridge
 import dev.agypocket.app.workspace.CustomizationEntry
 import dev.agypocket.app.workspace.FileEntry
 import dev.agypocket.app.workspace.WorkspaceManager
@@ -83,6 +88,10 @@ data class MainUiState(
     val terminalHistory: List<TerminalLine> = emptyList(),
     val isRunningTerminal: Boolean = false,
     val stderrLogs: List<String> = emptyList(),
+    val projectChanges: ProjectChangeSet? = null,
+    val changesWorkspacePath: String? = null,
+    val previewRegistration: PreviewMcpBridge.Registration? = null,
+    val previewNotice: String? = null,
 ) {
     val activeTitle: String
         get() = conversations.firstOrNull { it.id == activeConversationId }?.title ?: "新对话"
@@ -106,6 +115,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
     val oauthState: StateFlow<OAuthLoginState> = authManager.oauthState
 
+    private val taskStatusStore = TaskStatusStore(application)
+    val taskStatus = taskStatusStore.state
+    @Volatile private var activePocketTaskId: String? = null
+    private var creatingChat = false
+    private var latestChangeTaskId: String? = null
     private var activeSessionId: String? = null
     private var activeAssistantMsgId: String? = null
 
@@ -114,7 +128,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
         val installed = binaryManager.isInstalled()
         val cachedVer = binaryManager.getCachedVersion()
         val defaultWs = workspaceManager.defaultWorkspace
-        val restoredPath = restoredConversations.firstOrNull()?.workspacePath
+        val restoredPath = application.getSharedPreferences("agy_ui_prefs", Context.MODE_PRIVATE)
+            .getString("last_workspace_path", null) ?: restoredConversations.firstOrNull()?.workspacePath
         val startWs = workspaceManager.listWorkspaces()
             .firstOrNull { it.path == restoredPath }?.let { File(it.path) } ?: defaultWs
         val savedTheme = runCatching {
@@ -320,6 +335,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
             }
             try {
                 val apiKey = if (useSavedApiKey) authManager.getSavedApiKey() else null
+                revokePreview()
                 val init = acpClient.startAndInitialize(geminiApiKey = apiKey)
                 _uiState.update {
                     it.copy(
@@ -389,6 +405,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
         if (_uiState.value.isStreaming || _uiState.value.connectionState is ConnectionState.Connecting) return
         val dir = File(path)
         if (!dir.exists() || !dir.isDirectory) return
+        if (workspaceManager.listWorkspaces().none { it.path == dir.absolutePath }) return
+        getApplication<Application>().getSharedPreferences("agy_ui_prefs", Context.MODE_PRIVATE)
+            .edit().putString("last_workspace_path", dir.absolutePath).apply()
+        revokePreview()
         activeSessionId = null
         _uiState.update {
             it.copy(
@@ -584,13 +604,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
             )
         }
 
+        val workDir = currentWorkspaceDir()
+        val taskId = taskStatusStore.start(_uiState.value.activeConversationId)
+        activePocketTaskId = taskId
+        latestChangeTaskId = taskId
+        _uiState.update { it.copy(projectChanges = null, changesWorkspacePath = null) }
         viewModelScope.launch {
+            var before: ProjectSnapshot? = null
             try {
-                acpClient.sendPrompt(sessionId, trimmed)
-                finishStreaming(error = null)
+                before = withContext(Dispatchers.IO) { runCatching { ProjectChanges.snapshot(workDir) }.getOrNull() }
+                if (activePocketTaskId != taskId) return@launch
+                val stopReason = acpClient.sendPrompt(sessionId, trimmed)
+                if (activePocketTaskId == taskId) {
+                    when (stopReason.lowercase()) {
+                        "cancelled", "canceled" -> {
+                            taskStatusStore.interrupt(taskId)
+                            activePocketTaskId = null
+                            finishStreaming(error = "任务已中断")
+                        }
+                        "refusal", "max_tokens", "max_turn_requests" -> finishStreaming(error = "任务未完成")
+                        else -> finishStreaming(error = null)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (activePocketTaskId == taskId) {
+                    taskStatusStore.interrupt(taskId)
+                    activePocketTaskId = null
+                    finishStreaming(error = "请求已中断")
+                }
+                throw e
             } catch (t: Throwable) {
-                finishStreaming(error = t.message ?: "请求中断")
+                if (activePocketTaskId == taskId) finishStreaming(error = t.message ?: "请求中断")
             } finally {
+                val snapshot = before
+                if (snapshot != null && latestChangeTaskId == taskId) {
+                    val changes = withContext(Dispatchers.IO) {
+                        runCatching { ProjectChanges.compare(snapshot, ProjectChanges.snapshot(workDir)) }.getOrNull()
+                    }
+                    if (latestChangeTaskId == taskId) {
+                        _uiState.update { it.copy(projectChanges = changes, changesWorkspacePath = workDir.absolutePath) }
+                    }
+                }
                 refreshWorkspaceData()
             }
         }
@@ -599,17 +653,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
     fun stopStreaming() {
         val sessionId = activeSessionId ?: return
         viewModelScope.launch {
+            val taskId = activePocketTaskId ?: return@launch
+            taskStatusStore.interrupt(taskId)
+            activePocketTaskId = null
             runCatching { acpClient.cancelTurn(sessionId) }
-            finishStreaming(error = null)
+            finishStreaming(error = "已停止")
         }
     }
 
-    fun newChat() {
-        if (_uiState.value.isStreaming) return
+    fun newChat() = createChat(enablePreview = false)
+
+    fun newPreviewChat() = createChat(enablePreview = true)
+
+    private fun revokePreview() {
+        _uiState.value.previewRegistration?.close()
+        _uiState.update { it.copy(previewRegistration = null) }
+    }
+
+    private fun createChat(enablePreview: Boolean) {
+        if (_uiState.value.isStreaming || creatingChat) return
+        creatingChat = true
         viewModelScope.launch {
+            var prepared: PreviewMcpBridge.Registration? = null
             try {
                 val sessionWorkspace = currentWorkspaceDir()
-                val session = acpClient.newSession(sessionWorkspace)
+                if (enablePreview) {
+                    prepared = withContext(Dispatchers.IO) {
+                        PreviewMcpBridge.prepare(getApplication(), sessionWorkspace.absolutePath, enabled = true)
+                    }
+                    if (prepared == null) {
+                        _uiState.update { it.copy(previewNotice = "先在设置中启用本机 Python，再开启网页检查会话。") }
+                        return@launch
+                    }
+                }
+                val servers = prepared?.let { listOf(it.toAcpStdioServer()) }.orEmpty()
+                val session = acpClient.newSession(sessionWorkspace, servers)
+                revokePreview()
                 activeSessionId = session.sessionId
                 val newConv = ConversationRecord(
                     acpSessionId = session.sessionId,
@@ -619,6 +698,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
                 _uiState.update { state ->
                     val cleaned = state.conversations.filterNot { it.messages.isEmpty() }
                     state.copy(
+                        previewRegistration = prepared,
+                        previewNotice = if (enablePreview) "检查会话已开启；请在预览里只授权要检查的这一页。" else null,
                         conversations = listOf(newConv) + cleaned,
                         activeConversationId = newConv.id,
                         messages = emptyList(),
@@ -634,10 +715,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
                         currentModeId = session.currentModeId ?: state.currentModeId,
                     )
                 }
+                prepared = null // The active session now owns this capability.
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 _uiState.update {
-                    it.copy(connectionState = ConnectionState.Error(t.message ?: "创建新会话失败"))
+                    if (enablePreview) it.copy(previewNotice = "暂时无法开启网页检查会话。仍可手动预览。")
+                    else it.copy(connectionState = ConnectionState.Error(t.message ?: "创建新会话失败"))
                 }
+            } finally {
+                prepared?.close()
+                creatingChat = false
             }
         }
     }
@@ -645,6 +733,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
     fun selectConversation(convId: String) {
         if (_uiState.value.isStreaming) return
         val target = _uiState.value.conversations.firstOrNull { it.id == convId } ?: return
+        if (_uiState.value.activeConversationId != convId) revokePreview()
         val workspace = target.workspacePath?.let { path ->
             _uiState.value.workspaces.firstOrNull { it.path == path }?.let { File(it.path) }
         }
@@ -699,6 +788,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
     }
 
     fun resolvePermission(requestId: Long, optionId: String?) {
+        if (_uiState.value.pendingPermission?.requestId != requestId) return
+        taskStatusStore.resume(activePocketTaskId)
         _uiState.update { it.copy(pendingPermission = null) }
         acpClient.resolvePermission(requestId, optionId)
     }
@@ -716,6 +807,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
     }
 
     private fun finishStreaming(error: String?) {
+        taskStatusStore.complete(activePocketTaskId, error != null)
+        activePocketTaskId = null
         val targetId = activeAssistantMsgId
         activeAssistantMsgId = null
         _uiState.update { state ->
@@ -839,6 +932,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
     }
 
     override fun onPermissionRequested(permission: PendingPermission) {
+        taskStatusStore.waiting(activePocketTaskId)
         _uiState.update { it.copy(pendingPermission = permission) }
     }
 
@@ -850,7 +944,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
     }
 
     override fun onDisconnected(reason: String) {
-        if (_uiState.value.isStreaming) finishStreaming(error = reason)
+        if (_uiState.value.isStreaming) {
+            taskStatusStore.interrupt(activePocketTaskId)
+            activePocketTaskId = null
+            finishStreaming(error = reason)
+        }
         _uiState.update { state ->
             if (!state.showSetup && state.connectionState is ConnectionState.Ready) {
                 state.copy(connectionState = ConnectionState.Error(reason))
@@ -859,6 +957,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application), A
     }
 
     override fun onCleared() {
+        revokePreview()
+        taskStatusStore.interrupt(activePocketTaskId)
+        activePocketTaskId = null
         authManager.cancelOAuthLogin()
         acpClient.shutdown()
         AgyEngineService.stop(getApplication())

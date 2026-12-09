@@ -189,11 +189,11 @@ class AcpClient(
         !response.has("error")
     }
 
-    suspend fun newSession(cwd: File = binaryManager.workspaceDir): SessionResult =
+    suspend fun newSession(cwd: File = binaryManager.workspaceDir, mcpServers: List<JSONObject> = emptyList()): SessionResult =
         withContext(Dispatchers.IO) {
             val params = JSONObject().apply {
                 put("cwd", cwd.absolutePath)
-                put("mcpServers", JSONArray())
+                put("mcpServers", JSONArray().apply { mcpServers.forEach { put(it) } })
             }
             val response = sendRequest("session/new", params, timeoutMs = 30_000L)
             if (response.has("error")) {
