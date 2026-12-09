@@ -1,0 +1,12 @@
+{
+  "OPENSSL.txt": "https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.9/LICENSE.txt",
+  "OPENSSL-ACKNOWLEDGEMENTS.txt": "https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.9/ACKNOWLEDGEMENTS.md",
+  "BZIP2.txt": "https://sourceware.org/git/?p=bzip2.git;a=blob_plain;f=LICENSE;hb=bzip2-1.0.8",
+  "LIBFFI.txt": "https://raw.githubusercontent.com/libffi/libffi/v3.4.4/LICENSE",
+  "XZ.txt": "https://raw.githubusercontent.com/tukaani-project/xz/v5.4.6/COPYING",
+  "XZ-LGPL-2.1.txt": "https://raw.githubusercontent.com/tukaani-project/xz/v5.4.6/COPYING.LGPLv2.1",
+  "ZSTD.txt": "https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE",
+  "CPYTHON-EXPAT.txt": "https://raw.githubusercontent.com/python/cpython/v3.14.10/Modules/expat/COPYING",
+  "CPYTHON-MPDECIMAL.txt": "https://raw.githubusercontent.com/python/cpython/v3.14.10/Modules/_decimal/libmpdec/mpdecimal.h",
+  "CPYTHON-HACL-SHA2.txt": "https://raw.githubusercontent.com/python/cpython/v3.14.10/Modules/_hacl/Hacl_Hash_SHA2.c"
+}

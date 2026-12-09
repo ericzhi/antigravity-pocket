@@ -1,0 +1,2 @@
+# Preserve exact bytes of upstream license notices.
+app/src/main/assets/release-notices/** -text whitespace=-blank-at-eol,-blank-at-eof

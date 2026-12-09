@@ -30,3 +30,12 @@
 - https://support.google.com/googleplay/android-developer/answer/11926878
 - https://support.google.com/googleplay/android-developer/answer/16559646
 - https://developer.android.com/about/versions/10/behavior-changes-10
+
+### 当前 ARM64 Python 资产的声明
+
+在同一工作树运行：
+    pwsh -NoProfile -File .\tools\release\generate-python-notices.ps1
+
+生成器先核对已审查 runtime ZIP SHA-256，再按原字节保留 CPython 和嵌套 wheel 的许可、NOTICE、AUTHORS 与 vendor 清单，读取 OpenSSL 等精确版本的上游声明，写出来源索引和 SHA-256 清单。官方 OpenSSL 3.5.9 标签的 NOTICE 路径返回 404；已保留其完整 LICENSE.txt 和 ACKNOWLEDGEMENTS.md，不杜撰 NOTICE。源自实机版本信息的 SQLite 3.53.4 使用上游公共领域声明。APK 审计时须检查这些文件确实进入最终签名产物。
+
+另外，实际 ZIP 的 _sysconfigdata__android_aarch64-linux-android.py 确认 bz2、ctypes、decimal、lzma、pyexpat、ssl、sqlite3 和 zstd 组件及其链接标志。上游构建配方和精确二进制应配套审计；清单并未代表全部静态/原生模块的法律复核。当前资产仍含 CPython 测试目录、setuptools 79.0.1 测试 wheel 和两个无独立许可文件的合成 wheel 测试夹具。建议下次构建剥离整个 stdlib/test 再重新批准哈希，不要给不确定的夹具编造许可说明。公开 APK 签名、原生运行依赖、Gradle 依赖通知及分发授权仍是独立闸门。

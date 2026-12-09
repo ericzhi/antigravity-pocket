@@ -24,7 +24,17 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (providers.gradleProperty("pocketFreshQa").orNull == "true") {
+                applicationIdSuffix = ".freshqa"
+                versionNameSuffix = "-fresh-qa"
+            }
+        }
         release {
+            // First public preview has its own identity; it never overwrites private debug data.
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview.1"
+            resValue("string", "app_name", "Antigravity Pocket Preview")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
