@@ -13,8 +13,8 @@ import dev.agypocket.app.MainActivity
 
 /**
  * Lightweight foreground service inspired by dsh-go's DshService:
- * keeps the local `agy acp` process alive and prevents HyperOS/Android from cutting
- * network access when the user briefly switches apps on Pad/phone.
+ * gives the local engine a better chance to survive background restrictions, without
+ * guaranteeing that Android or HyperOS will keep its process or network alive.
  */
 class AgyEngineService : Service() {
 
@@ -46,10 +46,11 @@ class AgyEngineService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val status = intent?.getStringExtra(EXTRA_STATUS) ?: "Antigravity 本地引擎运行中"
+        if (intent == null) { stopSelf(startId); return START_NOT_STICKY }
+        val status = intent.getStringExtra(EXTRA_STATUS) ?: "Antigravity 本地引擎运行中"
         ensureChannel()
         startForeground(NOTIFICATION_ID, buildNotification(status))
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun ensureChannel() {
@@ -60,7 +61,7 @@ class AgyEngineService : Service() {
                 "Antigravity 引擎保活",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "保持本地 agy ACP 引擎在后台不被系统断网冻结"
+                description = "帮助本地引擎在切到后台时继续运行"
                 setShowBadge(false)
             }
             mgr.createNotificationChannel(channel)
@@ -87,6 +88,7 @@ class AgyEngineService : Service() {
             .setContentTitle("Antigravity Pocket")
             .setContentText(statusText)
             .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOngoing(true)
             .setContentIntent(pi)
             .build()

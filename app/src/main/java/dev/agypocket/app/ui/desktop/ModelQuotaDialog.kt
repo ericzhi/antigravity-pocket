@@ -16,6 +16,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.agypocket.app.acp.AgyAuthManager
@@ -30,7 +41,7 @@ import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
-private data class QuotaGroup(val name: String, val limits: List<String>)
+private data class QuotaGroup(val name: String, val limits: List<String>, val fiveHour: Double?)
 private sealed interface QuotaResult {
     data object Loading : QuotaResult
     data class Unavailable(val reason: String) : QuotaResult
@@ -38,13 +49,67 @@ private sealed interface QuotaResult {
 }
 
 @Composable
-internal fun ModelQuotaDialog(onDismiss: () -> Unit) {
+internal fun ModelQuotaBadge(modelName: String?) {
     val context = LocalContext.current.applicationContext
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var retry by remember { mutableStateOf(0) }
+    var open by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<QuotaResult>(QuotaResult.Loading) }
-    LaunchedEffect(context, retry) {
-        result = QuotaResult.Loading
-        result = withContext(Dispatchers.IO) {
+    var credits by remember { mutableStateOf<Long?>(null) }
+    var loadingCredits by remember { mutableStateOf(false) }
+    LaunchedEffect(context, lifecycle, retry) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                refreshing = true
+                try { result = requestQuota(context) } finally { refreshing = false }
+                delay(180_000)
+            }
+        }
+    }
+    LaunchedEffect(open, retry, context, lifecycle) {
+        if (!open) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            credits = null
+            loadingCredits = true
+            try { credits = requestCredits(context) } finally { loadingCredits = false }
+        }
+    }
+    val selected = modelName.orEmpty().lowercase()
+    val groupName = when {
+        selected.startsWith("gemini") || selected.startsWith("orchestrator") -> "Gemini 模型"
+        selected.startsWith("claude") || selected.startsWith("gpt") -> "Claude / GPT 模型"
+        else -> null
+    }
+    val fraction = (result as? QuotaResult.Available)?.groups?.firstOrNull { it.name == groupName }?.fiveHour
+    val pct = fraction?.let { (it * 100.0).roundToInt() }
+    val percentage = when {
+        fraction != null && fraction > 0.0 && pct == 0 -> "<1%"
+        pct != null -> "$pct%"
+        else -> "额度"
+    }
+    TextButton(
+        onClick = { open = true; if (!refreshing) retry++ },
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+        modifier = Modifier.semantics { contentDescription =
+            if (pct == null) "模型额度" else "模型额度，当前模型组五小时剩余 $percentage"
+        },
+    ) {
+        Box(Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(
+                progress = { fraction?.toFloat() ?: 0f },
+                modifier = Modifier.size(38.dp),
+                strokeWidth = 2.dp,
+                trackColor = MaterialTheme.colorScheme.outlineVariant,
+            )
+            Text(percentage, style = MaterialTheme.typography.labelSmall)
+        }
+    }
+    if (open) ModelQuotaDetails(result, refreshing || loadingCredits, credits, loadingCredits, { retry++ }, { open = false })
+}
+
+private suspend fun requestQuota(context: android.content.Context): QuotaResult =
+    withContext(Dispatchers.IO) {
             val binary = AgyBinaryManager(context)
             val auth = AgyAuthManager(context, binary)
             if (auth.getSavedAuthMode() == "api_key") {
@@ -52,7 +117,7 @@ internal fun ModelQuotaDialog(onDismiss: () -> Unit) {
             } else if (!binary.binaryFile.canExecute() || auth.getSavedAuthMode() == null) {
                 QuotaResult.Unavailable("先登录 Antigravity，再查看账号额度。")
             } else {
-                val output = java.io.File.createTempFile("model-quota-", ".json", context.cacheDir)
+                val output = dev.agypocket.app.storage.RegenerableCache.newQuotaFile(context, credits = false)
                 var process: Process? = null
                 try {
                     val running = ProcessBuilder(binary.binaryFile.absolutePath, "usage", "--json")
@@ -86,7 +151,47 @@ internal fun ModelQuotaDialog(onDismiss: () -> Unit) {
                 }
             }
         }
+
+private suspend fun requestCredits(context: android.content.Context): Long? =
+    withContext(Dispatchers.IO) {
+        val binary = AgyBinaryManager(context)
+        val auth = AgyAuthManager(context, binary)
+        if (!binary.binaryFile.canExecute() || auth.getSavedAuthMode() != "oauth") return@withContext null
+        val output = dev.agypocket.app.storage.RegenerableCache.newQuotaFile(context, credits = true)
+        var proc: Process? = null
+        try {
+            val running = ProcessBuilder(binary.binaryFile.absolutePath, "--output-format", "json", "-p", "/credits")
+                .directory(binary.workspaceDir)
+                .redirectOutput(output)
+                .redirectError(java.io.File("/dev/null"))
+                .apply {
+                    environment()["HOME"] = binary.homeDir.absolutePath
+                    environment()["TMPDIR"] = binary.tmpDir.absolutePath
+                    environment()["PATH"] = "${binary.binDir.absolutePath}:/system/bin:/system/xbin"
+                    environment()["SHELL"] = binary.bashFile.absolutePath
+                    environment()["TERM"] = "xterm-256color"
+                }.start()
+            proc = running
+            if (!running.waitFor(12, TimeUnit.SECONDS) || running.exitValue() != 0 || output.length() !in 1L..65536L) {
+                return@withContext null
+            }
+            val payload = JSONObject(output.readText(Charsets.UTF_8))
+            if (payload.optString("status") != "SUCCESS") return@withContext null
+            val command = payload.optJSONObject("command") ?: return@withContext null
+            if (command.optString("name") != "credits") return@withContext null
+            command.optJSONObject("data")?.optLong("remaining_credits", -1L)?.takeIf { it >= 0L }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } finally {
+            proc?.destroyForcibly()
+            output.delete()
+        }
     }
+
+@Composable
+private fun ModelQuotaDetails(result: QuotaResult, refreshing: Boolean, credits: Long?, loadingCredits: Boolean, onRefresh: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("模型额度") },
@@ -98,6 +203,14 @@ internal fun ModelQuotaDialog(onDismiss: () -> Unit) {
                     is QuotaResult.Available -> {
                         Text("同一组模型共用额度。刷新时间按平板当地时间显示。",
                             style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            when {
+                                loadingCredits -> "AI Credits：正在查询…"
+                                credits != null -> "AI Credits：剩余 $credits"
+                                else -> "AI Credits：暂时读不到"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                        )
                         current.groups.forEach { group ->
                             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Text(group.name, style = MaterialTheme.typography.titleSmall)
@@ -109,7 +222,7 @@ internal fun ModelQuotaDialog(onDismiss: () -> Unit) {
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
-        dismissButton = { TextButton(onClick = { retry++ }, enabled = result != QuotaResult.Loading) { Text("刷新") } },
+        dismissButton = { TextButton(onClick = onRefresh, enabled = !refreshing) { Text("刷新") } },
     )
 }
 
@@ -128,6 +241,7 @@ private fun parseQuota(output: String): List<QuotaGroup> {
             else -> raw.ifBlank { "其他模型" }.take(96)
         }
         val buckets = group.optJSONArray("buckets") ?: return@mapNotNull null
+        var fiveHour: Double? = null
         val limits = (0 until buckets.length()).mapNotNull bucket@{ bucketIndex ->
             val item = buckets.optJSONObject(bucketIndex) ?: return@bucket null
             val label = when (item.optString("window")) {
@@ -136,6 +250,7 @@ private fun parseQuota(output: String): List<QuotaGroup> {
                 else -> item.optString("name").ifBlank { "额度" }.take(64)
             }
             val fraction = item.optDouble("remaining_fraction")
+            if (item.optString("window") == "5h" && fraction in 0.0..1.0) fiveHour = fraction
             val count = item.optLong("remaining_count", -1L)
             val left = when {
                 fraction in 0.0..1.0 -> if (fraction > 0 && fraction < 0.005) "小于 1%" else "${(fraction * 100).roundToInt()}%"
@@ -148,6 +263,6 @@ private fun parseQuota(output: String): List<QuotaGroup> {
             }.getOrNull()
             "$label：剩余 $left" + if (reset == null) "" else " · $reset 刷新"
         }
-        if (limits.isEmpty()) null else QuotaGroup(name, limits)
+        if (limits.isEmpty()) null else QuotaGroup(name, limits, fiveHour)
     }
 }

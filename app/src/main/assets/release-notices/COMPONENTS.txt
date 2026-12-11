@@ -1,0 +1,19 @@
+THIRD-PARTY COMPONENTS: Android ARM64 local Python runtime
+CPython release: 3.14.10, published by Python Software Foundation.
+Official release: https://www.python.org/downloads/release/python-31410/
+Official ARM64 archive SHA-256: 423c80b957330cf0ebb92b9b20f2294c292144a441bdb0ceb8c69d14928e569b
+Local asset SHA-256: 4f0f08385b146594a6e39b10e83c0f08afa0bbc75645fd3a616148d775ae3eb8
+Android dependency recipe: https://github.com/python/cpython/blob/v3.14.10/Android/android.py
+Launcher source and local packaging recipe: tools/android-python/
+
+CPython.txt preserves the full CPython LICENSE from the corresponding embedded runtime asset.
+OpenSSL 3.5.9: Apache-2.0; OPENSSL.txt and OPENSSL-ACKNOWLEDGEMENTS.txt.
+SQLite 3.53.4: public domain per https://www.sqlite.org/copyright.html.
+Embedded pip 26.2.2 wheel: PIP.txt and original 43 licensed/notice/vendor metadata entries in upstream-wheels.
+The original CPython test bundle also contains a setuptools 79.0.1 test wheel: SETUPTOOLS-TEST-WHEEL.txt and 25 original entries in upstream-wheels.
+CPython Android build inputs include bzip2 1.0.8, libffi 3.4.4, XZ Utils 5.4.6 and zstd 1.5.7; exact versioned upstream notices are included.
+Bundled Expat notice and the exact CPython source license headers for libmpdec and HACL SHA2 are included. The app is not endorsed by any of these projects.
+
+This component notice is not a complete bill of materials for the app. Preserve the runtime and
+wheel notices together. Separately audit any test fixtures, static/native dependencies, downstream
+artifacts and Gradle libraries; general release authorization is not granted by these files.

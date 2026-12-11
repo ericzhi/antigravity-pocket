@@ -19,8 +19,7 @@ enum class ThemeMode(val label: String) {
 }
 
 /**
- * Refined Google Material 3 Expressive + Antigravity Desktop tonal surface system:
- * Uses layered tonal surfaces and pill selections instead of harsh 1dp wireframe boxes.
+ * Pocket tablet palette: distinct tones for reading, navigation, and task controls.
  */
 private val DarkColors = darkColorScheme(
     primary = Color(0xFFAABFFF),
@@ -32,14 +31,14 @@ private val DarkColors = darkColorScheme(
     secondaryContainer = Color(0xFF202530),
     onSecondaryContainer = Color(0xFFE3E8F0),
     tertiary = Color(0xFF6DD58C),
-    background = Color(0xFF10121B),          // Main chat canvas
+    background = Color(0xFF10131E),          // Main chat canvas
     onBackground = Color(0xFFE8EAED),
-    surface = Color(0xFF171A25),             // Sidebars / Workbench tonal layer
+    surface = Color(0xFF171C2B),             // Sidebars / Workbench tonal layer
     onSurface = Color(0xFFE8EAED),
-    surfaceVariant = Color(0xFF212634),      // Floating composer & cards
+    surfaceVariant = Color(0xFF222A3A),      // Floating composer & cards
     onSurfaceVariant = Color(0xFFB4B9C8),
-    outline = Color(0xFF2C3240),
-    outlineVariant = Color(0xFF202531),
+    outline = Color(0xFF8593B3),
+    outlineVariant = Color(0xFF414C68),
     error = Color(0xFFF28B82),
     onError = Color(0xFF601410),
     errorContainer = Color(0xFF411819),
@@ -56,14 +55,14 @@ private val LightColors = lightColorScheme(
     secondaryContainer = Color(0xFFE8EEF7),
     onSecondaryContainer = Color(0xFF1F2937),
     tertiary = Color(0xFF188038),
-    background = Color(0xFFFCFCFF),          // Airy pure canvas
+    background = Color(0xFFF8F9FE),          // Airy pure canvas
     onBackground = Color(0xFF1F1F1F),
-    surface = Color(0xFFF1F3FA),             // Soft Google Workspace sidebar tint
+    surface = Color(0xFFF0F3FA),             // Soft Google Workspace sidebar tint
     onSurface = Color(0xFF1F1F1F),
-    surfaceVariant = Color(0xFFEDF0F8),      // Soft tonal card surface (no harsh border needed)
+    surfaceVariant = Color(0xFFEBEFF8),      // Soft tonal card surface (no harsh border needed)
     onSurfaceVariant = Color(0xFF555E73),
-    outline = Color(0xFFDCE2EA),
-    outlineVariant = Color(0xFFE8EDF3),
+    outline = Color(0xFF748199),
+    outlineVariant = Color(0xFFD9E1EE),
     error = Color(0xFFD93025),
     onError = Color.White,
     errorContainer = Color(0xFFFCE8E6),
@@ -85,27 +84,27 @@ private val AppTypography = Typography(
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.Medium,
-        fontSize = 15.sp,
+        fontSize = 16.sp,
         lineHeight = 22.sp,
     ),
     bodyLarge = TextStyle(
-        fontSize = 15.sp,
+        fontSize = 16.sp,
         lineHeight = 24.sp,
     ),
     bodyMedium = TextStyle(
-        fontSize = 14.sp,
-        lineHeight = 21.sp,
+        fontSize = 15.sp,
+        lineHeight = 23.sp,
     ),
     labelMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.5.sp,
-        lineHeight = 16.sp,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
     ),
     labelSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
-        fontSize = 11.5.sp,
+        fontSize = 12.sp,
         lineHeight = 15.sp,
     ),
 )

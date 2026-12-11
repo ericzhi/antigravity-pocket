@@ -115,6 +115,10 @@ fun SettingsSheet(
             }
 
             PythonRuntimeSection()
+            LocalGitSection()
+            LocalDataToolsSection()
+            LocalNodeSection()
+            StorageSection()
 
             // Engine info card
             Surface(

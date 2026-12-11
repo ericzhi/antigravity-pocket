@@ -15,8 +15,8 @@ android {
         // from app-private filesDir on Android 10–17 (same mechanism used by Termux).
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 8
+        versionName = "0.5.1"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -24,7 +24,17 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (providers.gradleProperty("pocketFreshQa").orNull == "true") {
+                applicationIdSuffix = ".freshqa"
+                versionNameSuffix = "-fresh-qa"
+            }
+        }
         release {
+            // First public preview has its own identity; it never overwrites private debug data.
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview.1"
+            resValue("string", "app_name", "Antigravity Pocket Preview")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

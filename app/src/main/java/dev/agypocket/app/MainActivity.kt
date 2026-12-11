@@ -1,6 +1,13 @@
 package dev.agypocket.app
 
 import android.os.Bundle
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import dev.agypocket.app.taskstatus.TaskStatusStore
+import dev.agypocket.app.workspace.sharedProjectUris
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -14,13 +21,35 @@ import dev.agypocket.app.ui.setup.SetupScreen
 import dev.agypocket.app.ui.theme.AntigravityPocketTheme
 
 class MainActivity : ComponentActivity() {
+    private var incomingShares by mutableStateOf<List<Uri>>(emptyList())
+    private var pendingTaskChat by mutableStateOf<String?>(null)
+
+    private fun receiveIntent(intent: Intent?) {
+        incomingShares = sharedProjectUris(intent)
+        pendingTaskChat = intent?.let { TaskStatusStore.notificationConversationId(it) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receiveIntent(intent)
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) receiveIntent(intent)
         setContent {
             val vm: MainViewModel = viewModel()
             val uiState by vm.uiState.collectAsStateWithLifecycle()
             val oauthState by vm.oauthState.collectAsStateWithLifecycle()
+            val taskStatus by vm.taskStatus.collectAsStateWithLifecycle()
+            LaunchedEffect(pendingTaskChat, uiState.connectionState, uiState.isStreaming) {
+                val target = pendingTaskChat ?: return@LaunchedEffect
+                if (!uiState.showSetup && uiState.connectionState is ConnectionState.Ready && !uiState.isStreaming) {
+                    pendingTaskChat = null
+                    if (uiState.conversations.any { it.id == target }) vm.selectConversation(target)
+                }
+            }
 
             AntigravityPocketTheme(themeMode = uiState.themeMode) {
                 if (uiState.showSetup) {
@@ -42,12 +71,27 @@ class MainActivity : ComponentActivity() {
                 } else {
                     DesktopWorkspaceScreen(
                         state = uiState,
+                        taskLabel = taskStatus?.takeIf { it.conversationId == uiState.activeConversationId || it.phase.active }?.label,
+                        incomingShares = incomingShares,
+                        onSharedHandled = { incomingShares = emptyList(); vm.refreshWorkspaceData() },
                         onSendMessage = vm::sendMessage,
                         onStopStreaming = vm::stopStreaming,
                         onNewChat = vm::newChat,
+                        onNewPreviewChat = vm::newPreviewChat,
                         onSelectConversation = vm::selectConversation,
                         onDeleteConversation = vm::deleteConversation,
+                        onRenameConversation = vm::renameConversation,
+                        onLastObservedChanges = vm::lastObservedChanges,
+                        onArchiveConversation = vm::archiveConversation,
+                        onRestoreConversation = vm::restoreConversation,
+                        onClearChatNotice = vm::clearChatLibraryNotice,
                         onSelectWorkspace = vm::selectWorkspace,
+                        onOpenImportedWorkspace = vm::openImportedWorkspace,
+                        onRemoveWorkspace = vm::removeWorkspace,
+                        onRestoreWorkspace = vm::restoreWorkspace,
+                        onPlanPrivateDelete = vm::planPrivateProjectDeletion,
+                        onConfirmPrivateDelete = vm::deletePrivateProject,
+                        onStagePrivateExport = vm::stagePrivateProjectExport,
                         onCreateWorkspace = vm::createWorkspace,
                         onSelectModel = vm::selectModel,
                         onSelectMode = vm::selectMode,
@@ -61,6 +105,8 @@ class MainActivity : ComponentActivity() {
                         onEditFileContent = vm::editOpenFileContent,
                         onSaveOpenFile = vm::saveOpenFile,
                         onCloseOpenFile = vm::closeOpenFile,
+                        onClearEditorNotice = vm::clearEditorNotice,
+                        onDiscardEditorDraft = vm::discardOpenDraft,
                         onCreateFile = vm::createFile,
                         onDeleteFile = vm::deleteFile,
                         onRunTerminalCommand = vm::runTerminalCommand,

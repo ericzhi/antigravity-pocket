@@ -7,9 +7,9 @@
 ![Protocol](https://img.shields.io/badge/Protocol-ACP%20JSON--RPC%202.0-38BDF8)
 ![License](https://img.shields.io/badge/License-Apache%202.0-818CF8)
 
-## v0.1.2 · Source preview / 源码预览
+## v0.2.0 · Android preview / 安卓预览
 
-此仓库不提供预构建 APK 或二进制运行环境。当前版已在小米 Pad 7 Ultra 验证聊天历史恢复、平板本机脚本及账号额度显示。旧会话续聊、自选外部目录和 MCP 连接尚未验收。采用 Google 账号登录时，输入框下方选「模型 → 查看模型额度」。本地 Python 是可选构建资产，见 [构建说明](tools/android-python/README.md)。
+这是独立签名的公开测试版，不覆盖内部调试版。支持可见项目目录、文件差异、网页预览和固定额度入口。详见 [使用与已知限制](docs/v0.2.0-preview.1.md)。安装包发布到 GitHub Releases，不存入仓库源码。
 
 ## Features / 核心特性
 
@@ -59,3 +59,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - Google and Antigravity are trademarks of Google LLC.
 
 - [Third-party notices and acknowledgments](THIRD_PARTY_NOTICES.md) distinguish source licenses, downloaded components and design references.
+
+## Archive
+
+See [ARCHIVE.md](ARCHIVE.md) for scope and binary exclusions.

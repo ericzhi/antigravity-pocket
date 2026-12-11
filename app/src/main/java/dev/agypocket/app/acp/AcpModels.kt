@@ -61,6 +61,8 @@ data class ConversationRecord(
     val title: String = "新对话",
     val messages: List<ChatMessage> = emptyList(),
     val updatedAtMs: Long = System.currentTimeMillis(),
+    val archived: Boolean = false,
+    val manualTitle: Boolean = false,
 )
 
 data class PermissionOption(

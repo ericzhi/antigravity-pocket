@@ -43,14 +43,35 @@ class AgyBinaryManager(private val context: Context) {
     companion object {
         private const val DOWNLOAD_BASE_URL =
             "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
-        private const val BASH_STATIC_ARM64_URL =
-            "https://github.com/robxu9/bash-static/releases/download/5.2.015-1.2.3-2/bash-linux-aarch64"
-        private const val BASH_STATIC_AMD64_URL =
-            "https://github.com/robxu9/bash-static/releases/download/5.2.015-1.2.3-2/bash-linux-x86_64"
-        private const val BUSYBOX_ARM64_URL =
-            "https://github.com/EXALAB/Busybox-static/raw/main/busybox_arm64"
-        private const val BUSYBOX_AMD64_URL =
-            "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox"
+        private data class RuntimePin(val url: String, val bytes: Long, val sha256: String, val elfMachine: Int)
+
+        private val bashPins = mapOf(
+            "android_arm64" to RuntimePin(
+                "https://github.com/robxu9/bash-static/releases/download/5.2.015-1.2.3-2/bash-linux-aarch64",
+                2_380_424L, "8877ad33344af461ed801066322fd9a7808cd73e4e81087da228e32e8fad54ca", 183,
+            ),
+            "android_amd64" to RuntimePin(
+                "https://github.com/robxu9/bash-static/releases/download/5.2.015-1.2.3-2/bash-linux-x86_64",
+                1_289_856L, "64469a9512a00199c85622ec56f870f97d50457a4e06e0cfa39bae7adf0cc8f2", 62,
+            ),
+        )
+        private val busyboxPins = mapOf(
+            "android_arm64" to RuntimePin(
+                "https://raw.githubusercontent.com/EXALAB/Busybox-static/5209171f3bee8df53b142eba4f510bb75726ad20/busybox_arm64",
+                2_794_704L, "f3154aad70b2928e3a57be3e4e966d2574904425fd63e717b9aa55933cfaf08c", 183,
+            ),
+            "android_amd64" to RuntimePin(
+                "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox",
+                1_131_168L, "6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348", 62,
+            ),
+        )
+
+        private val runtimeDownloadHosts = setOf(
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+            "github-releases.githubusercontent.com", "raw.githubusercontent.com", "busybox.net", "www.busybox.net",
+        )
+        private const val FALLBACK_SH = "#!/system/bin/sh\nexec /system/bin/sh \"\$@\"\n"
+
         private const val PREFS_NAME = "agy_binary_prefs"
         private const val KEY_INSTALLED_VERSION = "installed_version"
     }
@@ -66,166 +87,208 @@ class AgyBinaryManager(private val context: Context) {
     val bashFile: File get() = File(binDir, "bash")
     val busyboxFile: File get() = File(binDir, "busybox")
 
-    fun isRealBashInstalled(): Boolean =
-        bashFile.exists() && bashFile.length() > 500_000L && bashFile.canExecute()
+    private data class Verification(val path: String, val bytes: Long, val modified: Long)
 
-    fun isBusyboxInstalled(): Boolean =
-        busyboxFile.exists() && busyboxFile.length() > 300_000L && busyboxFile.canExecute()
+    @Volatile private var bashVerification: Verification? = null
+    @Volatile private var busyboxVerification: Verification? = null
 
-    suspend fun ensureBusyboxInstalled(): Boolean = busyboxInstallLock.withLock { installBusyboxInternal() }
+    private fun currentPin(pins: Map<String, RuntimePin>): RuntimePin? =
+        runCatching { pins[detectPlatform()] }.getOrNull()
 
-    private suspend fun installBusyboxInternal(): Boolean = withContext(Dispatchers.IO) {
-        if (isBusyboxInstalled()) {
+    // These methods are UI indicators. Verification of existing bytes runs on IO in ensure*.
+    fun isRealBashInstalled(): Boolean = isPreviouslyVerified(bashFile, bashVerification)
+
+    fun isBusyboxInstalled(): Boolean = isPreviouslyVerified(busyboxFile, busyboxVerification)
+
+    private fun isPreviouslyVerified(file: File, verification: Verification?): Boolean =
+        verification != null && verification.path == file.absolutePath && file.canExecute() &&
+            file.length() == verification.bytes && file.lastModified() == verification.modified
+
+    suspend fun ensureBusyboxInstalled(): Boolean = busyboxInstallLock.withLock {
+        withContext(Dispatchers.IO) {
+            val pin = currentPin(busyboxPins)
+            val file = busyboxFile
+            var verified = pin?.let { verifyRuntime(file, it) }?.takeIf { file.canExecute() }
+            if (verified == null) {
+                busyboxVerification = null
+                // A previously installed binary that fails verification must not stay on PATH.
+                if (!runCatching { Files.deleteIfExists(file.toPath()) }.isSuccess) return@withContext false
+                if (pin != null && installPinnedRuntime(file, pin)) verified = verifyRuntime(file, pin)
+            }
+            busyboxVerification = verified
+            if (verified == null) {
+                removeManagedBusyboxApplets()
+                return@withContext false
+            }
             ensureBusyboxApplets()
-            return@withContext true
+            true
         }
-        val platform = runCatching { detectPlatform() }.getOrNull() ?: return@withContext false
-        val url = when (platform) {
-            "android_arm64" -> BUSYBOX_ARM64_URL
-            "android_amd64" -> BUSYBOX_AMD64_URL
-            else -> return@withContext false
-        }
-        val tmpFile = File(binDir, "busybox.tmp")
-        try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 45_000
-                instanceFollowRedirects = true
-            }
-            try {
-                if (conn.responseCode !in 200..299) return@withContext false
-                BufferedInputStream(conn.inputStream, 65536).use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(65536)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                        }
-                    }
-                }
-            } finally {
-                conn.disconnect()
-            }
-            val validElf = tmpFile.length() > 300_000L && FileInputStream(tmpFile).use { fis ->
-                val magic = ByteArray(4)
-                fis.read(magic) == 4 && magic[0] == 0x7F.toByte() && magic[1] == 'E'.code.toByte()
-            }
-            if (validElf) {
-                tmpFile.setReadable(true, false)
-                tmpFile.setExecutable(true, false)
-                Files.move(tmpFile.toPath(), busyboxFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                busyboxFile.setReadable(true, false)
-                busyboxFile.setExecutable(true, false)
-                ensureBusyboxApplets()
-                return@withContext true
-            } else {
-                tmpFile.delete()
-            }
-        } catch (_: Throwable) {
-            tmpFile.delete()
-        }
-        false
     }
 
+    private val busyboxApplets = listOf("wget", "unzip", "zip", "awk", "sed", "grep", "find", "tar", "diff", "patch", "vi", "less", "tree")
+    private fun busyboxAppletContents(name: String): String =
+        "#!/system/bin/sh\nexec \"${busyboxFile.absolutePath}\" $name \"\$@\"\n"
+
     private fun ensureBusyboxApplets() {
-        val applets = listOf("wget", "unzip", "zip", "awk", "sed", "grep", "find", "tar", "diff", "patch", "vi", "less", "tree")
-        val bbPath = busyboxFile.absolutePath
-        for (name in applets) {
+        for (name in busyboxApplets) {
             val wrapper = File(binDir, name)
-            if (!wrapper.exists()) {
-                runCatching {
-                    wrapper.writeText("#!/system/bin/sh\nexec \"$bbPath\" $name \"\$@\"\n", Charsets.UTF_8)
-                    wrapper.setReadable(true, false)
-                    wrapper.setExecutable(true, false)
-                }
+            if (!wrapper.exists()) runCatching { writeExecutable(wrapper, busyboxAppletContents(name)) }
+        }
+    }
+
+    private fun removeManagedBusyboxApplets() {
+        for (name in busyboxApplets) {
+            val wrapper = File(binDir, name)
+            val expected = busyboxAppletContents(name)
+            // Do not touch a user-provided command with the same name.
+            runCatching {
+                if (wrapper.isFile && wrapper.length() == expected.toByteArray().size.toLong() &&
+                    wrapper.readText() == expected
+                ) Files.deleteIfExists(wrapper.toPath())
             }
         }
     }
 
     /**
-     * Ensures a working `bash` exists in `filesDir/bin/bash`.
-     * Downloads a standalone static GNU Bash 5.2 binary (~2.3 MB, zero Termux dependency)
-     * and falls back to an Android /system/bin/sh wrapper if offline.
+     * Installs only reviewed Bash bytes. If unavailable, keep the app's exact Android sh
+     * wrapper; never execute an unverified old Bash or an unsuccessful download.
      */
-    suspend fun ensureBashInstalled(): Boolean = bashInstallLock.withLock { installBashInternal() }
-
-    private suspend fun installBashInternal(): Boolean = withContext(Dispatchers.IO) {
-        if (isRealBashInstalled()) return@withContext true
-
-        // Immediately write a fallback /system/bin/sh wrapper so bash is never absent
-        if (!bashFile.exists()) {
-            writeFallbackBashWrapper()
-        }
-
-        val platform = runCatching { detectPlatform() }.getOrNull() ?: return@withContext bashFile.canExecute()
-        val url = when (platform) {
-            "android_arm64" -> BASH_STATIC_ARM64_URL
-            "android_amd64" -> BASH_STATIC_AMD64_URL
-            else -> return@withContext bashFile.canExecute()
-        }
-
-        val tmpFile = File(binDir, "bash.tmp")
-        try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 45_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "AntigravityPocket/0.1.0 (Android)")
+    suspend fun ensureBashInstalled(): Boolean = bashInstallLock.withLock {
+        withContext(Dispatchers.IO) {
+            val file = bashFile
+            val pin = currentPin(bashPins)
+            val existing = pin?.let { verifyRuntime(file, it) }?.takeIf { file.canExecute() }
+            if (existing != null) {
+                bashVerification = existing
+                return@withContext true
             }
+            bashVerification = null
+            if (!isTrustedFallback(file) && !runCatching { writeExecutable(file, FALLBACK_SH) }.isSuccess) {
+                return@withContext false
+            }
+            if (pin != null && installPinnedRuntime(file, pin)) {
+                bashVerification = verifyRuntime(file, pin)
+                if (bashVerification != null) return@withContext true
+                runCatching { writeExecutable(file, FALLBACK_SH) }
+            }
+            isTrustedFallback(file)
+        }
+    }
+
+    private fun isTrustedFallback(file: File): Boolean = runCatching {
+        file.isFile && !Files.isSymbolicLink(file.toPath()) && file.canExecute() &&
+            file.length() == FALLBACK_SH.toByteArray().size.toLong() && file.readText() == FALLBACK_SH
+    }.getOrDefault(false)
+
+    private fun writeExecutable(file: File, contents: String) {
+        val tmp = File.createTempFile(".runtime-", ".tmp", binDir)
+        try {
+            tmp.writeText(contents)
+            check(tmp.setExecutable(true, true)) { "Cannot mark runtime wrapper executable" }
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    private fun installPinnedRuntime(destination: File, pin: RuntimePin): Boolean {
+        val tmp = runCatching { File.createTempFile(".runtime-", ".tmp", binDir) }.getOrNull() ?: return false
+        try {
+            val connection = openPinnedDownload(pin.url) ?: return false
             try {
-                if (conn.responseCode !in 200..299) return@withContext bashFile.canExecute()
-                BufferedInputStream(conn.inputStream, 65536).use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(65536)
+                val declared = connection.contentLengthLong
+                if (declared >= 0L && declared != pin.bytes) return false
+                var received = 0L
+                val start = System.nanoTime()
+                BufferedInputStream(connection.inputStream, 65_536).use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        val buffer = ByteArray(65_536)
                         while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
+                            if (System.nanoTime() - start > 90_000_000_000L) return false
+                            val n = input.read(buffer)
+                            if (n == -1) break
+                            received += n
+                            if (received > pin.bytes) return false
+                            output.write(buffer, 0, n)
                         }
                     }
                 }
+                if (received != pin.bytes) return false
             } finally {
-                conn.disconnect()
+                connection.disconnect()
             }
-
-            // Basic ELF magic check (\x7fELF) + minimum size
-            val validElf = tmpFile.length() > 500_000L && FileInputStream(tmpFile).use { fis ->
-                val magic = ByteArray(4)
-                fis.read(magic) == 4 &&
-                    magic[0] == 0x7F.toByte() &&
-                    magic[1] == 'E'.code.toByte() &&
-                    magic[2] == 'L'.code.toByte() &&
-                    magic[3] == 'F'.code.toByte()
-            }
-
-            if (validElf) {
-                tmpFile.setReadable(true, false)
-                tmpFile.setExecutable(true, false)
-                Files.move(tmpFile.toPath(), bashFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                bashFile.setReadable(true, false)
-                bashFile.setExecutable(true, false)
-                return@withContext true
-            } else {
-                tmpFile.delete()
-            }
-        } catch (_: Throwable) {
-            tmpFile.delete()
-        }
-        bashFile.canExecute()
-    }
-
-    private fun writeFallbackBashWrapper() {
-        try {
-            bashFile.writeText(
-                "#!/system/bin/sh\nexec /system/bin/sh \"\$@\"\n",
-                Charsets.UTF_8,
-            )
-            bashFile.setReadable(true, false)
-            bashFile.setExecutable(true, false)
-        } catch (_: Throwable) {
+            if (verifyRuntime(tmp, pin) == null || !tmp.setExecutable(true, true)) return false
+            Files.move(tmp.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            return destination.canExecute()
+        } catch (_: Exception) {
+            return false
+        } finally {
+            tmp.delete()
         }
     }
+
+    private fun openPinnedDownload(first: String): HttpURLConnection? {
+        var url = URL(first)
+        repeat(6) {
+            if (url.protocol != "https" || url.host.lowercase() !in runtimeDownloadHosts ||
+                url.userInfo != null || (url.port != -1 && url.port != 443)
+            ) return null
+            val connection = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "AntigravityPocket/0.2 (Android)")
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+            var keepOpen = false
+            try {
+                when (connection.responseCode) {
+                    200 -> {
+                        keepOpen = true
+                        return connection
+                    }
+                    301, 302, 303, 307, 308 -> {
+                        val location = connection.getHeaderField("Location") ?: return null
+                        url = URL(url, location)
+                    }
+                    else -> return null
+                }
+            } finally {
+                if (!keepOpen) connection.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun verifyRuntime(file: File, pin: RuntimePin): Verification? = runCatching {
+        if (!file.isFile || file.length() != pin.bytes || Files.isSymbolicLink(file.toPath())) return null
+        val modified = file.lastModified()
+        val hash = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).buffered(65_536).use { input ->
+            val header = ByteArray(20)
+            if (readFully(input, header) != header.size ||
+                header[0] != 0x7f.toByte() || header[1] != 'E'.code.toByte() ||
+                header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte() ||
+                header[4] != 2.toByte() || header[5] != 1.toByte()
+            ) return null
+            val machine = (header[18].toInt() and 255) or ((header[19].toInt() and 255) shl 8)
+            if (machine != pin.elfMachine) return null
+            hash.update(header)
+            val buffer = ByteArray(65_536)
+            var size = header.size.toLong()
+            while (true) {
+                val length = input.read(buffer)
+                if (length == -1) break
+                size += length
+                if (size > pin.bytes) return null
+                hash.update(buffer, 0, length)
+            }
+            if (size != pin.bytes) return null
+        }
+        val actual = hash.digest().joinToString("") { "%02x".format(it) }
+        if (actual != pin.sha256 || file.length() != pin.bytes || file.lastModified() != modified) return null
+        Verification(file.absolutePath, pin.bytes, modified)
+    }.getOrNull()
 
     fun detectPlatform(): String {
         val abis = Build.SUPPORTED_ABIS.map { it.lowercase() }

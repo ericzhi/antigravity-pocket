@@ -1,5 +1,8 @@
 package dev.agypocket.app.ui.desktop
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,6 +53,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
@@ -107,8 +111,18 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.agypocket.app.workspace.PrivateProjectDeletion
+import dev.agypocket.app.taskstatus.TaskResultMetadata
+import dev.agypocket.app.workspace.ProjectChangeKind
 import androidx.compose.ui.unit.sp
 import dev.agypocket.app.MainUiState
+import dev.agypocket.app.ui.glass.pocketCanvas
+import dev.agypocket.app.ui.glass.pocketGlass
+import androidx.compose.material.icons.rounded.Archive
+import android.net.Uri
+import dev.agypocket.app.ui.changes.ProjectChangesDialog
+import dev.agypocket.app.ui.preview.ProjectPreviewDialog
+import dev.agypocket.app.ui.workspace.VisibleWorkspaceActions
 import dev.agypocket.app.acp.AcpModeInfo
 import dev.agypocket.app.acp.AcpModelInfo
 import dev.agypocket.app.acp.ChatMessage
@@ -130,12 +144,27 @@ import kotlinx.coroutines.launch
 @Composable
 fun DesktopWorkspaceScreen(
     state: MainUiState,
+    taskLabel: String? = null,
+    incomingShares: List<Uri> = emptyList(),
+    onSharedHandled: () -> Unit = {},
+    onNewPreviewChat: () -> Unit = {},
     onSendMessage: (String) -> Unit,
     onStopStreaming: () -> Unit,
     onNewChat: () -> Unit,
     onSelectConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
+    onRenameConversation: (String, String) -> Unit,
+    onLastObservedChanges: suspend (String, String) -> TaskResultMetadata?,
+    onArchiveConversation: (String) -> Unit,
+    onRestoreConversation: (String) -> Unit,
+    onClearChatNotice: () -> Unit,
     onSelectWorkspace: (String) -> Unit,
+    onOpenImportedWorkspace: (String) -> Unit,
+    onRemoveWorkspace: (String) -> Unit,
+    onRestoreWorkspace: (String) -> Unit,
+    onPlanPrivateDelete: suspend (String) -> PrivateProjectDeletion.Plan,
+    onConfirmPrivateDelete: suspend (PrivateProjectDeletion.Plan) -> String,
+    onStagePrivateExport: suspend (PrivateProjectDeletion.Plan) -> java.io.File,
     onCreateWorkspace: (String) -> Unit,
     onSelectModel: (String) -> Unit,
     onSelectMode: (String) -> Unit,
@@ -149,6 +178,8 @@ fun DesktopWorkspaceScreen(
     onEditFileContent: (String) -> Unit,
     onSaveOpenFile: () -> Unit,
     onCloseOpenFile: () -> Unit,
+    onClearEditorNotice: () -> Unit,
+    onDiscardEditorDraft: () -> Unit,
     onCreateFile: (String, Boolean) -> Unit,
     onDeleteFile: (String) -> Unit,
     onRunTerminalCommand: (String) -> Unit,
@@ -173,6 +204,117 @@ fun DesktopWorkspaceScreen(
         var inputText by remember { mutableStateOf("") }
         var showNewWorkspaceDialog by remember { mutableStateOf(false) }
         var newWorkspaceName by remember { mutableStateOf("") }
+        var showFileChanges by remember(state.activeConversationId, state.activeWorkspacePath) { mutableStateOf(false) }
+        var choosePreview by remember { mutableStateOf(false) }
+        var previewFile by remember(state.activeWorkspacePath) { mutableStateOf<String?>(null) }
+        var chatAction by rememberSaveable { mutableStateOf<String?>(null) }
+        val activeChat = state.conversations.firstOrNull {
+            it.id == state.activeConversationId && it.messages.isNotEmpty()
+        }
+        val archivedChats = state.conversations.filter { it.archived }.sortedByDescending { it.updatedAtMs }
+        val chatActionReady = activeChat != null && !state.isStreaming && !state.chatLibraryBusy && !state.restoringChat
+        chatAction?.let { action ->
+            PocketChatActionDialog(action, activeChat, archivedChats, { chatAction = null },
+                onRenameConversation, onArchiveConversation, onRestoreConversation, onDeleteConversation)
+        }
+        state.chatLibraryNotice?.let { message ->
+            AlertDialog(onDismissRequest = onClearChatNotice, title = { Text("对话操作") },
+                text = { Text(message) }, confirmButton = { TextButton(onClick = onClearChatNotice) { Text("知道了") } })
+        }
+        state.editorNotice?.let { notice ->
+            AlertDialog(onDismissRequest = onClearEditorNotice, title = { Text("文件编辑") },
+                text = { Text(notice) },
+                confirmButton = { TextButton(onClick = onClearEditorNotice) { Text("保留草稿") } },
+                dismissButton = {
+                    if (state.openFileDirty && !state.editorSaving) TextButton(onClick = onDiscardEditorDraft) {
+                        Text("放弃未保存的草稿", color = MaterialTheme.colorScheme.error)
+                    }
+                })
+        }
+        var showRecordedChanges by remember(state.activeConversationId, state.activeWorkspacePath) { mutableStateOf(false) }
+        if (showRecordedChanges) {
+            val conversation = state.activeConversationId
+            val workspace = state.activeWorkspacePath
+            var loading by remember(conversation, workspace) { mutableStateOf(true) }
+            var record by remember(conversation, workspace) { mutableStateOf<TaskResultMetadata?>(null) }
+            var failed by remember(conversation, workspace) { mutableStateOf(false) }
+            LaunchedEffect(conversation, workspace) {
+                try {
+                    if (conversation != null && workspace != null) record = onLastObservedChanges(conversation, workspace)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (_: Exception) { failed = true }
+                finally { loading = false }
+            }
+            AlertDialog(onDismissRequest = { showRecordedChanges = false }, title = { Text("最近一次改动记录") },
+                text = {
+                    Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(when {
+                            loading -> "正在读取…"
+                            failed -> "本机记录读取失败；文件和对话没有被修改。"
+                            record == null -> "没有保存这个对话与项目的改动记录。"
+                            else -> "这是最近一次记录到的本地文件变化；它不代表文件仍存在、已写回或任务成功。"
+                        })
+                        record?.let { result ->
+                            if (result.incomplete) Text("结果不完整，部分路径未扫描或未保留。")
+                            if (result.entries.isEmpty() && !result.incomplete) Text("未观察到文件改动。")
+                            result.entries.forEach { entry ->
+                                val label = when (entry.kind) {
+                                    ProjectChangeKind.ADDED -> "新增"
+                                    ProjectChangeKind.MODIFIED -> "修改"
+                                    ProjectChangeKind.DELETED -> "删除"
+                                }
+                                Text("$label：${entry.relativePath}", style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                }, confirmButton = { TextButton(onClick = { showRecordedChanges = false }) { Text("关闭") } })
+        }
+        val hasChanges = state.projectChanges?.takeIf {
+            state.activeConversationId != null && state.changesConversationId == state.activeConversationId &&
+                state.changesWorkspacePath == state.activeWorkspacePath
+        }
+        if (showFileChanges && hasChanges != null) {
+            ProjectChangesDialog(hasChanges, onDismiss = { showFileChanges = false })
+        }
+        previewFile?.let { relativePath ->
+            ProjectPreviewDialog(
+                workspacePath = state.activeWorkspacePath,
+                htmlRelativePath = relativePath,
+                mcpRegistration = state.previewRegistration,
+                onAskPreview = if (!state.isStreaming && state.previewRegistration != null) ({
+                    onSendMessage("请用本次明确授权的网页预览工具 inspect_preview 和 preview_console 检查当前页面，只汇报实际看到的结果。不要访问外部网站或执行命令。")
+                }) else null,
+                onDismiss = { previewFile = null },
+            )
+        }
+        if (choosePreview) {
+            val pages = state.workspaceFiles.filter {
+                !it.isDirectory && (it.name.endsWith(".html", true) || it.name.endsWith(".htm", true))
+            }
+            AlertDialog(
+                onDismissRequest = { choosePreview = false },
+                title = { Text("预览项目网页") },
+                text = {
+                    Column(Modifier.heightIn(max = 330.dp).verticalScroll(rememberScrollState())) {
+                        if (pages.isEmpty()) Text("当前项目还没有 HTML 文件。让助手生成页面后，就可以在这里打开。")
+                        state.previewNotice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        if (state.previewRegistration == null) {
+                            TextButton(
+                                enabled = !state.isStreaming && state.connectionState is ConnectionState.Ready,
+                                onClick = onNewPreviewChat,
+                            ) { Text("新建网页检查会话") }
+                        }
+                        pages.take(80).forEach { page ->
+                            TextButton(onClick = { choosePreview = false; previewFile = page.relativePath }) {
+                                Text(page.relativePath)
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { choosePreview = false }) { Text("关闭") } },
+            )
+        }
 
         val drawerState = rememberDrawerState(DrawerValue.Closed)
         val scope = rememberCoroutineScope()
@@ -190,6 +332,11 @@ fun DesktopWorkspaceScreen(
                     onSelectConversation(id)
                 },
                 onDeleteConversation = onDeleteConversation,
+                onRemoveWorkspace = onRemoveWorkspace,
+                onRestoreWorkspace = onRestoreWorkspace,
+                onPlanPrivateDelete = onPlanPrivateDelete,
+                onConfirmPrivateDelete = onConfirmPrivateDelete,
+                onStagePrivateExport = onStagePrivateExport,
                 onSelectWorkspace = { path ->
                     if (!isTabletWide) scope.launch { drawerState.close() }
                     onSelectWorkspace(path)
@@ -211,6 +358,58 @@ fun DesktopWorkspaceScreen(
         val centerContent: @Composable (Modifier) -> Unit = { mod ->
             CenterAgentCanvas(
                 state = state,
+                projectToolbar = {
+                    var menuOpen by remember { mutableStateOf(false) }
+                    VisibleWorkspaceActions(
+                        workspacePath = state.activeWorkspacePath,
+                        sharedUris = incomingShares,
+                        onImported = onOpenImportedWorkspace,
+                        onSharedHandled = onSharedHandled,
+                        busy = state.isStreaming || state.isRunningTerminal,
+                        trigger = { openProject ->
+                            Box {
+                                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(40.dp)) {
+                                    Icon(Icons.Rounded.MoreHoriz, contentDescription = "更多聊天操作")
+                                }
+                                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                    DropdownMenuItem(text = { Text("重命名") }, enabled = chatActionReady, onClick = { menuOpen = false; chatAction = "rename" })
+                                    DropdownMenuItem(text = { Text("分享") }, enabled = chatActionReady, onClick = { menuOpen = false; chatAction = "share" })
+                                    DropdownMenuItem(text = { Text("摘要") }, enabled = chatActionReady, onClick = { menuOpen = false; chatAction = "summary" })
+                                    DropdownMenuItem(text = { Text("归档对话") }, enabled = chatActionReady && activeChat?.archived == false, onClick = { menuOpen = false; chatAction = "archive" })
+                                    DropdownMenuItem(text = { Text("删除对话", color = if (chatActionReady) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant) }, enabled = chatActionReady, onClick = { menuOpen = false; chatAction = "delete" })
+                                    DropdownMenuItem(text = { Text("已归档对话") }, enabled = !state.chatLibraryBusy && !state.isStreaming, onClick = { menuOpen = false; chatAction = "archived" })
+                                    HorizontalDivider()
+                                    DropdownMenuItem(text = { Text("项目与成果") }, onClick = {
+                                        menuOpen = false; openProject()
+                                    })
+                                    DropdownMenuItem(text = { Text("文件差异") }, enabled = hasChanges != null, onClick = {
+                                        menuOpen = false; showFileChanges = true
+                                    })
+                                    DropdownMenuItem(text = { Text("最近一次改动记录") }, enabled = activeChat != null, onClick = {
+                                        menuOpen = false; showRecordedChanges = true
+                                    })
+                                    DropdownMenuItem(text = { Text("网页预览") }, onClick = {
+                                        menuOpen = false; choosePreview = true
+                                    })
+                                }
+                            }
+                        },
+                    )
+                },
+                projectActivity = {
+                    if (taskLabel != null || hasChanges?.entries?.isNotEmpty() == true) {
+                        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            taskLabel?.let { status ->
+                                Text(status, modifier = Modifier.padding(start = 4.dp),
+                                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (hasChanges?.entries?.isNotEmpty() == true) {
+                                TextButton(onClick = { showFileChanges = true }) { Text("查看本轮改动") }
+                            }
+                        }
+                    }
+                },
                 inputText = inputText,
                 onInputChange = { inputText = it },
                 isLeftSidebarOpen = if (isTabletWide) showLeftSidebar else drawerState.isOpen,
@@ -362,17 +561,136 @@ private fun DesktopLeftSidebar(
     onSelectConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
     onSelectWorkspace: (String) -> Unit,
+    onRemoveWorkspace: (String) -> Unit,
+    onRestoreWorkspace: (String) -> Unit,
+    onPlanPrivateDelete: suspend (String) -> PrivateProjectDeletion.Plan,
+    onConfirmPrivateDelete: suspend (PrivateProjectDeletion.Plan) -> String,
+    onStagePrivateExport: suspend (PrivateProjectDeletion.Plan) -> java.io.File,
     onOpenNewWorkspaceDialog: () -> Unit,
     onOpenWorkbenchTab: (WorkbenchTab) -> Unit,
     onCycleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     var searchQuery by remember { mutableStateOf("") }
+    var expandedProjectPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var removingPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var showRemoved by rememberSaveable { mutableStateOf(false) }
+    val projectScope = rememberCoroutineScope()
+    var deletionPlan by remember { mutableStateOf<PrivateProjectDeletion.Plan?>(null) }
+    var privateDeleteBusy by remember { mutableStateOf(false) }
+    var privateDeleteNote by remember { mutableStateOf<String?>(null) }
+    val projectBusy = privateDeleteBusy || state.privateProjectBusy || state.isStreaming || state.isRunningTerminal || state.openFileDirty ||
+        state.restoringChat || state.connectionState is ConnectionState.Connecting
+    val exportContext = LocalContext.current
+    var pendingExportPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val staged = pendingExportPath?.let { java.io.File(it) }
+        pendingExportPath = null
+        if (staged != null) projectScope.launch {
+            privateDeleteBusy = true
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    if (uri != null) {
+                        val root = exportContext.cacheDir.canonicalFile
+                        check(staged.canonicalFile.parentFile == root && !java.nio.file.Files.isSymbolicLink(staged.toPath()))
+                        val output = exportContext.contentResolver.openOutputStream(uri, "w") ?: error("No destination")
+                        output.use { stream -> staged.inputStream().use { it.copyTo(stream) } }
+                    }
+                }
+                if (uri != null) privateDeleteNote = "已导出 ZIP。项目与聊天都还在；确认备份后可重新选择彻底删除。"
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { privateDeleteNote = "未确认导出完成。项目未删除；请检查目标文件并重试。" }
+            finally {
+                runCatching { if (staged.canonicalFile.parentFile == exportContext.cacheDir.canonicalFile &&
+                    !java.nio.file.Files.isSymbolicLink(staged.toPath())) staged.delete() }
+                privateDeleteBusy = false
+            }
+        }
+    }
+    fun requestPrivateDelete(path: String) {
+        if (projectBusy) return
+        if (path == state.activeWorkspacePath) {
+            privateDeleteNote = "这个项目正在打开。可先从「项目与成果」导出，再打开另一段对话或新建普通对话后删除。"
+            return
+        }
+        privateDeleteBusy = true
+        projectScope.launch {
+            try { deletionPlan = onPlanPrivateDelete(path) }
+            catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { privateDeleteNote = "这个项目暂不能彻底删除。请确认它是 Pocket 本地项目，没有链接外部文件夹，也没有在运行。" }
+            finally { privateDeleteBusy = false }
+        }
+    }
+    deletionPlan?.let { plan ->
+        AlertDialog(onDismissRequest = { if (!privateDeleteBusy) deletionPlan = null },
+            title = { Text("彻底删除本机项目？") },
+            text = { Text("将永久删除「${java.io.File(plan.projectPath).name}」的 Pocket 私有目录，含 ${plan.fileCount} 个文件（${plan.totalBytes} 字节）。聊天、外部原件与已导出成果保留。有未导出的文件时，建议先导出 ZIP。") },
+            confirmButton = { TextButton(enabled = !projectBusy, onClick = {
+                privateDeleteBusy = true
+                projectScope.launch {
+                    try { privateDeleteNote = onConfirmPrivateDelete(plan); if (expandedProjectPath == plan.projectPath) expandedProjectPath = null }
+                    catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                    catch (_: Exception) { privateDeleteNote = "项目有变化或无法安全删除。未确认清理完成，请重新检查。" }
+                    finally { deletionPlan = null; privateDeleteBusy = false }
+                }
+            }) { Text("彻底删除", color = MaterialTheme.colorScheme.error) } },
+            dismissButton = {
+                Row {
+                    TextButton(enabled = !projectBusy, onClick = {
+                        privateDeleteBusy = true
+                        projectScope.launch {
+                            try {
+                                val staged = onStagePrivateExport(plan)
+                                pendingExportPath = staged.absolutePath
+                                deletionPlan = null
+                                exportPicker.launch(java.io.File(plan.projectPath).name + ".zip")
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                            catch (_: Exception) { privateDeleteNote = "未能准备导出。项目未删除，可以重新检查。" }
+                            finally { privateDeleteBusy = false }
+                        }
+                    }) { Text("先导出 ZIP") }
+                    TextButton(enabled = !privateDeleteBusy, onClick = { deletionPlan = null }) { Text("取消") }
+                }
+            })
+    }
+    privateDeleteNote?.let { note ->
+        AlertDialog(onDismissRequest = { privateDeleteNote = null }, title = { Text("项目文件") },
+            text = { Text(note) }, confirmButton = { TextButton(onClick = { privateDeleteNote = null }) { Text("知道了") } })
+    }
+    removingPath?.let { path ->
+        val ws = state.workspaces.firstOrNull { it.path == path }
+        if (ws != null) AlertDialog(
+            onDismissRequest = { removingPath = null },
+            title = { Text("从项目列表移除「${workspaceDisplayName(ws.name)}」？") },
+            text = { Text("不会删除项目文件、外部原件或历史对话。以后可以从「已移除项目」恢复。") },
+            confirmButton = { TextButton(enabled = !projectBusy, onClick = { onRemoveWorkspace(path); if (expandedProjectPath == path) expandedProjectPath = null; removingPath = null }) { Text("移除项目") } },
+            dismissButton = { TextButton(onClick = { removingPath = null }) { Text("取消") } },
+        )
+    }
+    if (showRemoved) AlertDialog(
+        onDismissRequest = { showRemoved = false },
+        title = { Text("已移除项目") },
+        text = {
+            Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
+                state.hiddenWorkspaces.forEach { ws ->
+                    TextButton(enabled = !projectBusy, onClick = { onRestoreWorkspace(ws.path) }) {
+                        Text("恢复 ${workspaceDisplayName(ws.name)}")
+                    }
+                }
+                if (state.hiddenWorkspaces.isEmpty()) Text("没有已移除项目。")
+            }
+        },
+        confirmButton = { TextButton(onClick = { showRemoved = false }) { Text("关闭") } },
+    )
     var pendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
-    val filteredConvs = remember(state.conversations, searchQuery) {
-        val saved = state.conversations.filter { it.messages.isNotEmpty() }
-        if (searchQuery.isBlank()) saved
-        else saved.filter { it.title.contains(searchQuery, ignoreCase = true) }
+    val recentConversations = remember(state.conversations, searchQuery) {
+        state.conversations.filter { !it.archived && it.messages.isNotEmpty() }
+            .filter { searchQuery.isBlank() || it.title.contains(searchQuery, ignoreCase = true) }
+            .sortedByDescending { it.updatedAtMs }
+    }
+    val defaultWorkspacePath = state.workspaces.firstOrNull { it.name == "default" }?.path
+    fun startChatIn(path: String?) {
+        if (path == null || path == state.activeWorkspacePath) onNewChat() else onSelectWorkspace(path)
     }
     val isCurrentlyDark = when (state.themeMode) {
         ThemeMode.DARK -> true
@@ -458,7 +776,7 @@ private fun DesktopLeftSidebar(
         Spacer(Modifier.height(14.dp))
 
         LazyColumn(
-            modifier = Modifier.heightIn(max = 134.dp),
+            modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             item {
@@ -486,14 +804,15 @@ private fun DesktopLeftSidebar(
                 }
             }
 
-            items(state.workspaces, key = { it.path }) { ws ->
+            state.workspaces.forEach { ws ->
+              item(key = "project:${ws.path}") {
                 val active = ws.path == state.activeWorkspacePath
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(22.dp))
                         .background(if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
-                        .clickable { onSelectWorkspace(ws.path) }
+                        .clickable { expandedProjectPath = if (expandedProjectPath == ws.path) null else ws.path }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -514,44 +833,63 @@ private fun DesktopLeftSidebar(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    Text(
-                        text = "${ws.fileCount}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    )
+                    if (ws.name != "default") {
+                        var projectMenu by remember { mutableStateOf(false) }
+                        Box {
+                            IconButton(onClick = { projectMenu = true }, enabled = !projectBusy) {
+                                Icon(Icons.Rounded.MoreHoriz, contentDescription = "项目操作：${ws.name}")
+                            }
+                            DropdownMenu(expanded = projectMenu, onDismissRequest = { projectMenu = false }) {
+                                DropdownMenuItem(text = { Text("移除项目") }, onClick = {
+                                    projectMenu = false; removingPath = ws.path
+                                })
+                                DropdownMenuItem(text = { Text("彻底删除本机项目", color = MaterialTheme.colorScheme.error) },
+                                    onClick = { projectMenu = false; requestPrivateDelete(ws.path) })
+                            }
+                        }
+                    }
+                }
+              }
+              if (expandedProjectPath == ws.path) {
+                item(key = "project-start:${ws.path}") {
+                    TextButton(onClick = { startChatIn(ws.path) }, enabled = !projectBusy,
+                        modifier = Modifier.padding(start = 18.dp)) { Text("＋ 在此项目新建对话") }
+                }
+                val projectChats = recentConversations.filter {
+                    it.workspacePath == ws.path || (ws.name == "default" && it.workspacePath == null)
+                }
+                if (projectChats.isEmpty()) item(key = "project-empty:${ws.path}") {
+                    Text("此项目暂无对话", modifier = Modifier.padding(start = 24.dp, bottom = 8.dp),
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                items(projectChats, key = { "project-chat:${it.id}" }) { conv ->
+                    TextButton(onClick = { onSelectConversation(conv.id) },
+                        modifier = Modifier.fillMaxWidth().padding(start = 14.dp)) {
+                        Text(conv.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth())
+                    }
+                }
+              }
+            }
+            if (state.hiddenWorkspaces.isNotEmpty()) item(key = "projects-removed") {
+                TextButton(onClick = { showRemoved = true }) { Text("已移除项目") }
+            }
+            item(key = "recent-heading") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 10.dp, top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("最近对话",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f))
+                    IconButton(onClick = { startChatIn(defaultWorkspacePath) }, enabled = !projectBusy,
+                        modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Rounded.Add, contentDescription = "新建对话", tint = MaterialTheme.colorScheme.primary)
+                    }
                 }
             }
-
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, top = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "最近对话",
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            IconButton(
-                onClick = onNewChat,
-                enabled = !state.isStreaming,
-                modifier = Modifier.size(48.dp),
-            ) {
-                Icon(
-                    Icons.Rounded.Add,
-                    contentDescription = "新建对话",
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
-        }
-
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            if (filteredConvs.isEmpty()) item {
+            if (recentConversations.isEmpty()) item {
                 Text(
                     if (searchQuery.isBlank()) "还没有对话，点 ＋ 开始。"
                     else "没有匹配的对话",
@@ -560,7 +898,7 @@ private fun DesktopLeftSidebar(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                 )
             }
-            items(filteredConvs, key = { it.id }) { conv ->
+            items(recentConversations, key = { it.id }) { conv ->
                 val selected = conv.id == state.activeConversationId
                 Row(
                     modifier = Modifier
@@ -588,7 +926,7 @@ private fun DesktopLeftSidebar(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    if (!state.isStreaming) {
+                    if (!state.isStreaming && !state.chatLibraryBusy) {
                         IconButton(
                             onClick = { pendingDeleteId = conv.id },
                             modifier = Modifier.size(24.dp),
@@ -656,7 +994,7 @@ private fun DesktopLeftSidebar(
         AlertDialog(
             onDismissRequest = { pendingDeleteId = null },
             title = { Text("删除这段对话？") },
-            text = { Text("「${pendingDelete.title}」的聊天记录会被删除，不能撤回。项目文件不会删除。") },
+            text = { Text("「${pendingDelete.title}」的本机聊天记录会被删除，不能撤回。项目文件、共享附件、已导出文件及引擎端记录不会删除。") },
             confirmButton = {
                 TextButton(
                     enabled = !state.isStreaming,
@@ -703,6 +1041,8 @@ private fun SidebarShortcutRow(
 @Composable
 private fun CenterAgentCanvas(
     state: MainUiState,
+    projectToolbar: @Composable () -> Unit,
+    projectActivity: @Composable () -> Unit,
     inputText: String,
     onInputChange: (String) -> Unit,
     isLeftSidebarOpen: Boolean,
@@ -731,14 +1071,16 @@ private fun CenterAgentCanvas(
 
     Column(
         modifier = modifier
-            .background(MaterialTheme.colorScheme.background)
+            .pocketCanvas()
             .imePadding(),
     ) {
         // Airy Desktop Header Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 7.dp, vertical = 5.dp)
                 .height(52.dp)
+                .pocketGlass(elevation = 3.dp)
                 .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -772,6 +1114,7 @@ private fun CenterAgentCanvas(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            ModelQuotaBadge(state.models.firstOrNull { it.id == state.currentModelId }?.name ?: state.currentModelId)
             IconButton(onClick = onNewChat, enabled = !state.isStreaming, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Rounded.Add, contentDescription = "新建对话", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
             }
@@ -783,9 +1126,15 @@ private fun CenterAgentCanvas(
                     modifier = Modifier.size(20.dp),
                 )
             }
+            projectToolbar()
         }
         HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
+        projectActivity()
+        state.historyNotice?.let { notice ->
+            Text(notice, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp))
+        }
         if (state.planSteps.isNotEmpty()) {
             LivePlanBanner(steps = state.planSteps)
         }
@@ -801,7 +1150,7 @@ private fun CenterAgentCanvas(
                     workspaceName = workspaceDisplayName(state.activeWorkspaceName),
                     isRealBashReady = state.isRealBashReady,
                     onPickPrompt = { p ->
-                        if (state.connectionState is ConnectionState.Ready && !state.isStreaming) onSendMessage(p)
+                        if (state.connectionState is ConnectionState.Ready && state.chatCanSend && !state.isStreaming) onSendMessage(p)
                         else onInputChange(p)
                     },
                     modifier = Modifier
@@ -1225,8 +1574,6 @@ private fun DesktopComposerWithPopups(
     modifier: Modifier = Modifier,
 ) {
     var showModelMenu by remember { mutableStateOf(false) }
-    var showQuota by remember { mutableStateOf(false) }
-    if (showQuota) ModelQuotaDialog(onDismiss = { showQuota = false })
     var showModeMenu by remember { mutableStateOf(false) }
     val isCurrentlyDark = when (state.themeMode) {
         ThemeMode.DARK -> true
@@ -1365,15 +1712,9 @@ private fun DesktopComposerWithPopups(
         // Elevated Floating Google M3 / Antigravity Composer Card
         Surface(
             shape = RoundedCornerShape(24.dp),
-            color = if (isCurrentlyDark) MaterialTheme.colorScheme.surfaceVariant else Color.White,
-            shadowElevation = if (isCurrentlyDark) 2.dp else 4.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(
-                    width = 0.8.dp,
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
-                    shape = RoundedCornerShape(24.dp),
-                ),
+            color = Color.Transparent,
+            shadowElevation = 0.dp,
+            modifier = Modifier.fillMaxWidth().pocketGlass(shape = RoundedCornerShape(24.dp)),
         ) {
             Column(
                 modifier = Modifier.padding(start = 18.dp, end = 12.dp, top = 14.dp, bottom = 10.dp),
@@ -1386,7 +1727,7 @@ private fun DesktopComposerWithPopups(
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
                         )
                     }
-                    val canSendNow = inputText.isNotBlank() && state.connectionState is ConnectionState.Ready && !state.isStreaming
+                    val canSendNow = inputText.isNotBlank() && state.connectionState is ConnectionState.Ready && state.chatCanSend && !state.isStreaming
                     BasicTextField(
                         value = inputText,
                         onValueChange = onInputChange,
@@ -1443,7 +1784,6 @@ private fun DesktopComposerWithPopups(
                                 modifier = Modifier.widthIn(max = 210.dp),
                             ) { showModelMenu = true }
                             DropdownMenu(expanded = showModelMenu, onDismissRequest = { showModelMenu = false }) {
-                                DropdownMenuItem(text = { Text("查看模型额度") }, onClick = { showModelMenu = false; showQuota = true })
                                 if (state.models.isEmpty()) DropdownMenuItem(text = { Text("模型列表暂不可用") }, enabled = false, onClick = {})
                                 state.models.forEach { m: AcpModelInfo ->
                                     DropdownMenuItem(
@@ -1469,7 +1809,7 @@ private fun DesktopComposerWithPopups(
                             Icon(Icons.Rounded.Stop, contentDescription = "停止生成", modifier = Modifier.size(18.dp))
                         }
                     } else {
-                        val canSend = inputText.isNotBlank() && state.connectionState is ConnectionState.Ready
+                        val canSend = inputText.isNotBlank() && state.connectionState is ConnectionState.Ready && state.chatCanSend
                         FilledIconButton(
                             onClick = onSend,
                             enabled = canSend,

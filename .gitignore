@@ -15,3 +15,13 @@ captures/
 *.apk
 .env*
 /app/src/main/assets/local-python/*.zip
+
+# Locally verified Git candidate; never included in public release builds.
+/app/src/debug/assets/local-git/
+
+# Private debug-only jq and SQLite candidates; do not commit the binaries.
+/app/src/debug/assets/local-cli/
+
+/app/src/debug/assets/local-node/
+
+/app/src/release/assets/local-node/
